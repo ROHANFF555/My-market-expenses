@@ -1,0 +1,13 @@
+{
+  "name": "আমার বাজার খরচ",
+  "short_name": "বাজার খরচ",
+  "description": "পরিবারের বাজারের হিসাব — লিস্ট, খরচ, বাকি/উধার, মাসিক সামারি",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f9f7",
+  "theme_color": "#0e7a3d",
+  "lang": "bn",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
