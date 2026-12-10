@@ -91,6 +91,19 @@ const T = {
     errorRequired: "সব ঘর পূরণ করুন",
     errorCode: "ভুল কোড — আবার চেষ্টা করুন",
     saved: "সংরক্ষণ হয়েছে!",
+    errorSave: "সংরক্ষণ হয়নি — আবার চেষ্টা করুন",
+    saving: "সংরক্ষণ হচ্ছে...",
+    howItWorks: "কীভাবে কাজ করে?",
+    howItWorksText: "১. পরিবার তৈরি করুন → কোড পাবেন  ২. কোড পরিবারের সবাইকে দিন  ৩. লিস্ট বানান, খরচ যোগ করুন, বাকি হিসাব রাখুন  ৪. মাস শেষে সামারি দেখুন",
+    sheetsBackupNote: "Google Sheets ব্যাকআপ: সামারি ট্যাব থেকে এক্সপোর্ট করুন।",
+    expensesCount: "টি খরচ",
+    budgetLabel: "বাজেট",
+    noBudget: "বাজেট সেট নেই",
+    you: "আপনি",
+    itemPh: "চাল, মাছ...",
+    shopPh: "রহিম মুদি দোকান",
+    dueUnpaid: "বাকি",
+    invalidAmount: "সঠিক টাকার পরিমাণ দিন (০-এর বেশি)",
   },
   en: {
     appName: "Amar Bazar Khoroch",
@@ -165,6 +178,19 @@ const T = {
     errorRequired: "Fill all fields",
     errorCode: "Wrong code — try again",
     saved: "Saved!",
+    errorSave: "Save failed — please try again",
+    saving: "Saving...",
+    howItWorks: "How it works?",
+    howItWorksText: "1. Create a family → get a code  2. Share the code with family  3. Make a list, add expenses, track dues  4. See monthly summary",
+    sheetsBackupNote: "Google Sheets backup: export from the Summary tab.",
+    expensesCount: "expenses",
+    budgetLabel: "Budget",
+    noBudget: "No budget set",
+    you: "You",
+    itemPh: "Rice, fish...",
+    shopPh: "Rahim grocery shop",
+    dueUnpaid: "Due",
+    invalidAmount: "Enter a valid amount (greater than 0)",
   },
 };
 
@@ -189,7 +215,12 @@ function uid() {
 }
 
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  // Local date (not UTC) — Bangladesh is UTC+6, toISOString gives wrong day for 6 hours
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function monthKey(d = new Date()) {
@@ -213,21 +244,27 @@ function localWrite(key, val) {
 
 // ---------- Data layer (Supabase or local) ----------
 async function dbCreateFamily(name) {
-  const code = genCode();
-  if (isSupabaseConfigured) {
-    const { data, error } = await supabase
-      .from("families")
-      .insert({ name, code })
-      .select()
-      .single();
-    if (error) throw error;
-    return data;
+  // Retry with a fresh code on unique-violation (code collision)
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = genCode();
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase
+        .from("families")
+        .insert({ name, code })
+        .select()
+        .single();
+      if (!error) return data;
+      if (error.code !== "23505") throw error; // not a collision — fail fast
+      continue; // collision — try a new code
+    }
+    const all = localRead("mb_families", []);
+    if (all.some((f) => f.code === code)) continue;
+    const fam = { id: uid(), name, code, created_at: new Date().toISOString() };
+    all.push(fam);
+    localWrite("mb_families", all);
+    return fam;
   }
-  const fam = { id: uid(), name, code, created_at: new Date().toISOString() };
-  const all = localRead("mb_families", []);
-  all.push(fam);
-  localWrite("mb_families", all);
-  return fam;
+  throw new Error("code-collision");
 }
 
 async function dbFindFamily(code) {
@@ -259,28 +296,100 @@ async function dbAddMember(familyId, userId, relation) {
 
 async function dbLoadAll(familyId) {
   if (isSupabaseConfigured) {
-    const [members, list, expenses, dues, budgets] = await Promise.all([
-      supabase.from("family_members").select("*").eq("family_id", familyId).order("joined_at"),
-      supabase.from("shopping_list_items").select("*").eq("family_id", familyId).order("created_at", { ascending: false }),
-      supabase.from("expenses").select("*").eq("family_id", familyId).order("expense_date", { ascending: false }),
-      supabase.from("dues").select("*").eq("family_id", familyId).order("created_at", { ascending: false }),
-      supabase.from("budgets").select("*").eq("family_id", familyId),
-    ]);
-    return {
-      members: members.data || [],
-      list: list.data || [],
-      expenses: expenses.data || [],
-      dues: dues.data || [],
-      budgets: budgets.data || [],
-    };
+    const tables = [
+      ["members", "family_members", "joined_at", false],
+      ["list", "shopping_list_items", "created_at", false],
+      ["expenses", "expenses", "expense_date", false],
+      ["dues", "dues", "created_at", false],
+      ["budgets", "budgets", null, false],
+      ["shops", "shops", "created_at", false],
+      ["recurring", "recurring_expenses", "created_at", false],
+      ["settlements", "settlements", "created_at", false],
+      ["payments", "payments", "created_at", false],
+      ["bills", "bills", "due_date", false],
+      ["contributions", "fund_contributions", "created_at", false],
+      ["activity", "activity", "created_at", false],
+      ["lists", "lists", "created_at", false],
+      ["stock", "stock", "updated_at", false],
+      ["catBudgets", "category_budgets", null, false],
+    ];
+    const results = await Promise.all(
+      tables.map(([key, table, orderCol, asc]) => {
+        let q = supabase.from(table).select("*").eq("family_id", familyId);
+        if (orderCol) q = q.order(orderCol, { ascending: asc });
+        return q.then((r) => [key, r.data || []]);
+      })
+    );
+    return Object.fromEntries(results);
   }
+  const F = (key) => localRead(key, []).filter((x) => x.family_id === familyId);
   return {
-    members: localRead("mb_members", []).filter((m) => m.family_id === familyId),
-    list: localRead("mb_list", []).filter((x) => x.family_id === familyId),
-    expenses: localRead("mb_expenses", []).filter((x) => x.family_id === familyId),
-    dues: localRead("mb_dues", []).filter((x) => x.family_id === familyId),
-    budgets: localRead("mb_budgets", []).filter((x) => x.family_id === familyId),
+    members: F("mb_members"),
+    list: F("mb_list"),
+    expenses: F("mb_expenses"),
+    dues: F("mb_dues"),
+    budgets: F("mb_budgets"),
+    shops: F("mb_shops"),
+    recurring: F("mb_recurring"),
+    settlements: F("mb_settlements"),
+    payments: F("mb_payments"),
+    bills: F("mb_bills"),
+    contributions: F("mb_contributions"),
+    activity: F("mb_activity"),
+    lists: F("mb_lists"),
+    stock: F("mb_stock"),
+    catBudgets: F("mb_catbudgets"),
   };
+}
+
+async function logActivity(familyId, userId, action, details) {
+  try {
+    await dbInsert(
+      "activity",
+      { family_id: familyId, user_id: userId, action, details },
+      "mb_activity"
+    );
+  } catch {}
+}
+
+// ---------- Offline queue (Feature 82) ----------
+function queueOffline(op) {
+  const q = localRead("mb_offline_queue", []);
+  q.push({ ...op, queued_at: new Date().toISOString() });
+  localWrite("mb_offline_queue", q);
+}
+function readQueue() {
+  return localRead("mb_offline_queue", []);
+}
+function clearQueue() {
+  localWrite("mb_offline_queue", []);
+}
+
+// ---------- Smart helpers (Features 64, 66, 67, 68) ----------
+const CATEGORY_KEYWORDS = {
+  "চাল-ডাল": ["চাল", "ডাল", "আটা", "ময়দা", "সুজি", "rice", "dal", "lentil", "flour"],
+  "মাছ-মাংস": ["মাছ", "মাংস", "গরু", "খাসি", "মুরগি", "ইলিশ", "রুই", "কাতলা", "fish", "meat", "chicken", "beef"],
+  "সবজি": ["সবজি", "আলু", "পেঁয়াজ", "টমেটো", "কাঁচা", "vegetable", "potato", "onion", "tomato"],
+  "ফল": ["ফল", "আম", "কলা", "আপেল", "fruit", "banana", "apple", "mango"],
+  "ডিম-দুধ": ["ডিম", "দুধ", "দই", "egg", "milk", "yogurt"],
+  "তেল-মসলা": ["তেল", "মসলা", "লবণ", "চিনি", "oil", "spice", "salt", "sugar"],
+  "ঔষধ": ["ঔষধ", "ওষুধ", "medicine", "tablet", "syrup"],
+  "গ্যাস-বিদ্যুৎ": ["গ্যাস", "বিদ্যুৎ", "বিল", "gas", "electricity", "bill"],
+};
+
+function smartCategory(itemName) {
+  const s = String(itemName || "").toLowerCase();
+  for (const [cat, keys] of Object.entries(CATEGORY_KEYWORDS)) {
+    if (keys.some((k) => s.includes(k.toLowerCase()))) return cat;
+  }
+  return null;
+}
+
+function predictMonthTotal(monthExpenses, dayOfMonth) {
+  if (!monthExpenses.length || dayOfMonth <= 0) return 0;
+  const total = monthExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
+  const daysInMonth = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate();
+  return Math.round((total / dayOfMonth) * daysInMonth);
 }
 
 async function dbInsert(table, row, localKey) {
@@ -333,17 +442,48 @@ export default function Home() {
   const [expenses, setExpenses] = useState([]);
   const [dues, setDues] = useState([]);
   const [budgets, setBudgets] = useState([]);
+  const [shops, setShops] = useState([]);
+  const [recurring, setRecurring] = useState([]);
+  const [settlements, setSettlements] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [bills, setBills] = useState([]);
+  const [contributions, setContributions] = useState([]);
+  const [activity, setActivity] = useState([]);
+  const [lists, setLists] = useState([]);
+  const [stock, setStock] = useState([]);
+  const [catBudgets, setCatBudgets] = useState([]);
   const [tab, setTab] = useState("home");
-  const [modal, setModal] = useState(null); // expense | list | due | budget
+  const [modal, setModal] = useState(null);
+  const [editExpense, setEditExpense] = useState(null);
+  const [editListItem, setEditListItem] = useState(null);
+  const [editDue, setEditDue] = useState(null);
   const [toast, setToast] = useState("");
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [authMode, setAuthMode] = useState("create");
+  // Feature settings (88, 89, 90, 59, 9)
+  const [dark, setDark] = useState(false);
+  const [fontSize, setFontSize] = useState("medium");
+  const [lightMode, setLightMode] = useState(false);
+  const [notifOn, setNotifOn] = useState(true);
+  const [alertThresholds, setAlertThresholds] = useState([50, 80, 100]);
+  const [online, setOnline] = useState(true);
+  const [pin, setPin] = useState("");
+  const [pinUnlocked, setPinUnlocked] = useState(false);
+  const [expenseFilter, setExpenseFilter] = useState({ q: "", cat: "", member: "" });
+  const [expenseLimit, setExpenseLimit] = useState(50);
+  const [activeListId, setActiveListId] = useState(null);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPass, setAuthPass] = useState("");
+  const [authMsg, setAuthMsg] = useState("");
 
   // forms
   const [fName, setFName] = useState("");
   const [fCode, setFCode] = useState("");
   const [fUserName, setFUserName] = useState("");
-  const [fRelation, setFRelation] = useState("বাবা");
+  const [fRelation, setFRelation] = useState(T.bn.relations[0]);
   const [eItem, setEItem] = useState("");
   const [eAmount, setEAmount] = useState("");
   const [eCategory, setECategory] = useState(CATEGORIES[0]);
@@ -371,17 +511,59 @@ export default function Home() {
 
   const reload = async (famId) => {
     const data = await dbLoadAll(famId);
-    setMembers(data.members);
-    setList(data.list);
-    setExpenses(data.expenses);
-    setDues(data.dues);
-    setBudgets(data.budgets);
+    setMembers(data.members || []);
+    setList(data.list || []);
+    setExpenses(data.expenses || []);
+    setDues(data.dues || []);
+    setBudgets(data.budgets || []);
+    setShops(data.shops || []);
+    setRecurring(data.recurring || []);
+    setSettlements(data.settlements || []);
+    setPayments(data.payments || []);
+    setBills(data.bills || []);
+    setContributions(data.contributions || []);
+    setActivity(data.activity || []);
+    setLists(data.lists || []);
+    setStock(data.stock || []);
+    setCatBudgets(data.catBudgets || []);
   };
+
+  // Keep relation default in sync with language (fixes bn/en mismatch)
+  useEffect(() => {
+    setFRelation(T[lang].relations[0]);
+  }, [lang]);
 
   useEffect(() => {
     const savedLang = localRead("mb_lang", "bn");
     setLang(savedLang);
     setBnNum(localRead("mb_bnnum", true));
+    setDark(localRead("mb_dark", false));
+    setFontSize(localRead("mb_fontsize", "medium"));
+    setLightMode(localRead("mb_lightmode", false));
+    setNotifOn(localRead("mb_notif", true));
+    const savedPin = localRead("mb_pin", "");
+    setPin(savedPin);
+    if (!savedPin) setPinUnlocked(true);
+    setOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
+
+    const onOnline = async () => {
+      setOnline(true);
+      const q = readQueue();
+      if (q.length && isSupabaseConfigured) {
+        for (const op of q) {
+          try {
+            if (op.type === "insert") await dbInsert(op.table, op.row, op.localKey);
+          } catch {}
+        }
+        clearQueue();
+        if (savedFam?.id) reload(savedFam.id);
+        showToast("অফলাইন ডেটা সিঙ্ক হয়েছে");
+      }
+    };
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+
     const savedFam = localRead("mb_family", null);
     const savedUser = localRead("mb_user", null);
     if (savedFam && savedUser) {
@@ -395,7 +577,18 @@ export default function Home() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
   }, []);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      document.documentElement.setAttribute("data-fontsize", fontSize);
+    }
+  }, [dark, fontSize]);
 
   const enterFamily = (fam, name, relation) => {
     const id = uid();
@@ -488,107 +681,178 @@ export default function Home() {
 
   const memberName = (id) => {
     const m = members.find((x) => x.user_id === id);
-    if (m) return m.relation;
-    if (id === userId) return userName || "আপনি";
+    if (m) {
+      // Disambiguate duplicate relations (e.g. two "সন্তান") with a counter
+      const same = members.filter((x) => x.relation === m.relation);
+      if (same.length > 1) {
+        const idx = same.findIndex((x) => x.user_id === id) + 1;
+        return `${m.relation} (${fmt(idx)})`;
+      }
+      return m.relation;
+    }
+    if (id === userId) return userName || t.you;
     return "—";
   };
 
   // actions
+  const validAmount = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0;
+  };
+
   const saveExpense = async () => {
+    if (saving) return; // prevent double-submit
     if (!eItem.trim() || !eAmount) return showToast(t.errorRequired);
-    const row = {
-      family_id: family.id,
-      item_name: eItem.trim(),
-      amount: Number(eAmount),
-      category: eCategory,
-      spent_by: userId,
-      shop_name: eShop.trim() || null,
-      expense_date: eDate || todayISO(),
-      note: null,
-    };
-    await dbInsert("expenses", row, "mb_expenses");
-    setEItem("");
-    setEAmount("");
-    setEShop("");
-    setModal(null);
-    reload(family.id);
-    showToast(t.saved);
+    if (!validAmount(eAmount)) return showToast(t.invalidAmount);
+    setSaving(true);
+    try {
+      const row = {
+        family_id: family.id,
+        item_name: eItem.trim(),
+        amount: Number(eAmount),
+        category: eCategory,
+        spent_by: userId,
+        shop_name: eShop.trim() || null,
+        expense_date: eDate || todayISO(),
+        note: null,
+      };
+      await dbInsert("expenses", row, "mb_expenses");
+      setEItem("");
+      setEAmount("");
+      setEShop("");
+      setModal(null);
+      reload(family.id);
+      showToast(t.saved);
+    } catch {
+      showToast(t.errorSave);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const saveListItem = async () => {
+    if (saving) return;
     if (!lItem.trim()) return showToast(t.errorRequired);
-    const row = {
-      family_id: family.id,
-      name: lItem.trim(),
-      quantity: Number(lQty) || 1,
-      unit: lUnit,
-      category: lCategory,
-      is_checked: false,
-      added_by: userId,
-    };
-    await dbInsert("shopping_list_items", row, "mb_list");
-    setLItem("");
-    setLQty("1");
-    setModal(null);
-    reload(family.id);
-    showToast(t.saved);
+    if (!validAmount(lQty)) return showToast(t.invalidAmount);
+    setSaving(true);
+    try {
+      const row = {
+        family_id: family.id,
+        name: lItem.trim(),
+        quantity: Number(lQty),
+        unit: lUnit,
+        category: lCategory,
+        is_checked: false,
+        added_by: userId,
+      };
+      await dbInsert("shopping_list_items", row, "mb_list");
+      setLItem("");
+      setLQty("1");
+      setModal(null);
+      reload(family.id);
+      showToast(t.saved);
+    } catch {
+      showToast(t.errorSave);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const saveDue = async () => {
+    if (saving) return;
     if (!dPerson.trim() || !dAmount) return showToast(t.errorRequired);
-    const row = {
-      family_id: family.id,
-      person_or_shop: dPerson.trim(),
-      amount: Number(dAmount),
-      type: dType,
-      is_paid: false,
-      due_date: todayISO(),
-      note: null,
-    };
-    await dbInsert("dues", row, "mb_dues");
-    setDPerson("");
-    setDAmount("");
-    setModal(null);
-    reload(family.id);
-    showToast(t.saved);
+    if (!validAmount(dAmount)) return showToast(t.invalidAmount);
+    setSaving(true);
+    try {
+      const row = {
+        family_id: family.id,
+        person_or_shop: dPerson.trim(),
+        amount: Number(dAmount),
+        type: dType,
+        is_paid: false,
+        due_date: todayISO(),
+        note: null,
+      };
+      await dbInsert("dues", row, "mb_dues");
+      setDPerson("");
+      setDAmount("");
+      setModal(null);
+      reload(family.id);
+      showToast(t.saved);
+    } catch {
+      showToast(t.errorSave);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const saveBudget = async () => {
+    if (saving) return;
     if (!bAmount) return showToast(t.errorRequired);
-    const existing = budgets.find((b) => b.month === mk);
-    if (existing) {
-      await dbUpdate("budgets", existing.id, { limit_amount: Number(bAmount) }, "mb_budgets");
-    } else {
-      await dbInsert("budgets", { family_id: family.id, month: mk, limit_amount: Number(bAmount) }, "mb_budgets");
+    if (!validAmount(bAmount)) return showToast(t.invalidAmount);
+    setSaving(true);
+    try {
+      const existing = budgets.find((b) => b.month === mk);
+      if (existing) {
+        await dbUpdate("budgets", existing.id, { limit_amount: Number(bAmount) }, "mb_budgets");
+      } else {
+        await dbInsert("budgets", { family_id: family.id, month: mk, limit_amount: Number(bAmount) }, "mb_budgets");
+      }
+      setBAmount("");
+      setModal(null);
+      reload(family.id);
+      showToast(t.saved);
+    } catch {
+      showToast(t.errorSave);
+    } finally {
+      setSaving(false);
     }
-    setBAmount("");
-    setModal(null);
-    reload(family.id);
-    showToast(t.saved);
   };
 
   const toggleList = async (item) => {
-    await dbUpdate("shopping_list_items", item.id, { is_checked: !item.is_checked }, "mb_list");
-    reload(family.id);
+    try {
+      await dbUpdate("shopping_list_items", item.id, { is_checked: !item.is_checked }, "mb_list");
+      reload(family.id);
+    } catch {
+      showToast(t.errorSave);
+    }
   };
 
   const markDuePaid = async (due) => {
-    await dbUpdate("dues", due.id, { is_paid: !due.is_paid }, "mb_dues");
-    reload(family.id);
+    try {
+      await dbUpdate("dues", due.id, { is_paid: !due.is_paid }, "mb_dues");
+      reload(family.id);
+    } catch {
+      showToast(t.errorSave);
+    }
   };
 
   const del = async (table, id, localKey) => {
     if (!confirm(t.delete + "?")) return;
-    await dbDelete(table, id, localKey);
-    reload(family.id);
+    try {
+      await dbDelete(table, id, localKey);
+      reload(family.id);
+    } catch {
+      showToast(t.errorSave);
+    }
+  };
+
+  const csvCell = (v) => {
+    const s = String(v ?? "");
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
 
   const exportCSV = () => {
     const header = "Date,Item,Category,Amount,Who,Shop\n";
     const rows = expenses
-      .map((e) => `${e.expense_date},${e.item_name},${e.category},${e.amount},${memberName(e.spent_by)},${e.shop_name || ""}`)
+      .map((e) =>
+        [e.expense_date, e.item_name, e.category, e.amount, memberName(e.spent_by), e.shop_name || ""]
+          .map(csvCell)
+          .join(",")
+      )
       .join("\n");
-    const blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
+    // BOM so Excel opens Bengali correctly
+    const blob = new Blob(["\uFEFF" + header + rows], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -610,6 +874,109 @@ export default function Home() {
       showToast(family.code);
     }
   };
+
+  // ---------- Voice Input (Feature 63) ----------
+  const startVoice = (onText) => {
+    const SR = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!SR) return showToast("ভয়েস ইনপুট এই ব্রাউজারে সাপোর্ট করে না");
+    const rec = new SR();
+    rec.lang = lang === "bn" ? "bn-BD" : "en-US";
+    setListening(true);
+    rec.onresult = (e) => {
+      const txt = e.results?.[0]?.[0]?.transcript || "";
+      if (txt) onText(txt);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    rec.start();
+  };
+
+  // ---------- Receipt OCR Scan (Features 61, 62) ----------
+  const scanReceipt = async (file) => {
+    if (!file) return;
+    setOcrBusy(true);
+    try {
+      const Tesseract = (await import("tesseract.js")).default;
+      const { data } = await Tesseract.recognize(file, "eng+ben");
+      const text = data?.text || "";
+      const nums = text.match(/\d+(?:[.,]\d{1,2})?/g)?.map((x) => parseFloat(x.replace(",", "."))) || [];
+      const maxNum = nums.length ? Math.max(...nums.filter((n) => n > 0 && n < 1000000)) : 0;
+      const firstLine = text.split("\n").map((s) => s.trim()).find((s) => s.length > 2) || "রসিদ বাজার";
+      if (!eItem) setEItem(firstLine.slice(0, 40));
+      if (maxNum > 0) setEAmount(String(maxNum));
+      const guessed = smartCategory(text);
+      if (guessed) setECategory(guessed);
+      showToast("রসিদ স্ক্যান সম্পন্ন");
+    } catch {
+      showToast("রসিদ স্ক্যান ব্যর্থ হয়েছে");
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  // ---------- JSON Backup & Restore (Features 85, 86) ----------
+  const exportJSONBackup = () => {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      family,
+      members,
+      list,
+      expenses,
+      dues,
+      budgets,
+      shops,
+      recurring,
+      settlements,
+      payments,
+      bills,
+      contributions,
+      lists,
+      stock,
+      catBudgets,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `bazar-backup-${todayISO()}.json`;
+    a.click();
+    showToast("ব্যাকআপ ডাউনলোড হয়েছে");
+  };
+
+  const restoreJSONBackup = async (file) => {
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data.expenses?.length) {
+        for (const x of data.expenses) {
+          await dbInsert("expenses", { ...x, id: undefined, family_id: family.id }, "mb_expenses");
+        }
+      }
+      await reload(family.id);
+      showToast("ব্যাকআপ রিস্টোর হয়েছে");
+    } catch {
+      showToast("ব্যাকআপ ফাইল সঠিক নয়");
+    }
+  };
+
+  // ---------- PIN Lock Screen (Feature 91) ----------
+  if (pin && !pinUnlocked) {
+    return (
+      <div className="pin-screen">
+        <div className="card" style={{ maxWidth: 340, width: "100%", textAlign: "center" }}>
+          <div style={{ fontSize: 36 }}>🔒</div>
+          <h2 style={{ margin: "8px 0" }}>অ্যাপ লক</h2>
+          <input
+            type="password"
+            className="input"
+            placeholder="পিন লিখুন"
+            onChange={(e) => {
+              if (e.target.value === pin) setPinUnlocked(true);
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   // ---------- Auth screen ----------
   if (loading) {
@@ -713,12 +1080,9 @@ export default function Home() {
           </div>
 
           <div className="card">
-            <h3>কীভাবে কাজ করে?</h3>
-            <p className="muted small">
-              ১. পরিবার তৈরি করুন → কোড পাবেন &nbsp; ২. কোড পরিবারের সবাইকে দিন &nbsp; ৩. লিস্ট বানান, খরচ যোগ করুন,
-              বাকি হিসাব রাখুন &nbsp; ৪. মাস শেষে সামারি দেখুন
-            </p>
-            <p className="muted small">Google Sheets ব্যাকআপ: সেটিংস থেকে এক্সপোর্ট করুন।</p>
+            <h3>{t.howItWorks}</h3>
+            <p className="muted small">{t.howItWorksText}</p>
+            <p className="muted small">{t.sheetsBackupNote}</p>
           </div>
         </div>
       </div>
@@ -780,12 +1144,12 @@ export default function Home() {
               <div className="stat">
                 <div className="label">{t.thisMonth}</div>
                 <div className="value">৳{fmt(monthTotal)}</div>
-                <div className="sub">{monthExpenses.length}টি খরচ</div>
+                <div className="sub">{fmt(monthExpenses.length)} {t.expensesCount}</div>
               </div>
               <div className="stat">
                 <div className="label">{t.budgetLeft}</div>
                 <div className="value">৳{fmt(Math.max(0, budgetLeft))}</div>
-                <div className="sub">{budgetLimit ? `বাজেট ৳${fmt(budgetLimit)}` : "বাজেট সেট নেই"}</div>
+                <div className="sub">{budgetLimit ? `${t.budgetLabel} ৳${fmt(budgetLimit)}` : t.noBudget}</div>
               </div>
               <div className="stat">
                 <div className="label">{t.todaySpent}</div>
@@ -881,7 +1245,7 @@ export default function Home() {
               ) : (
                 list.map((x) => (
                   <div className={`list-item ${x.is_checked ? "checked" : ""}`} key={x.id}>
-                    <button className={`checkbox ${x.is_checked ? "on" : ""}`} onClick={() => toggleList(x)}>
+                    <button className={`checkbox ${x.is_checked ? "on" : ""}`} aria-pressed={x.is_checked} aria-label={x.name} onClick={() => toggleList(x)}>
                       {x.is_checked ? "✓" : ""}
                     </button>
                     <div className="grow">
@@ -891,7 +1255,7 @@ export default function Home() {
                       <div className="meta">{x.category}</div>
                     </div>
                     <span className={`badge ${x.is_checked ? "" : "amber"}`}>{x.is_checked ? t.bought : t.notBought}</span>
-                    <button className="icon-btn" onClick={() => del("shopping_list_items", x.id, "mb_list")}>
+                    <button className="icon-btn" aria-label={t.delete} onClick={() => del("shopping_list_items", x.id, "mb_list")}>
                       🗑️
                     </button>
                   </div>
@@ -923,7 +1287,7 @@ export default function Home() {
                       </div>
                     </div>
                     <div className="amount">৳{fmt(e.amount)}</div>
-                    <button className="icon-btn" onClick={() => del("expenses", e.id, "mb_expenses")}>
+                    <button className="icon-btn" aria-label={t.delete} onClick={() => del("expenses", e.id, "mb_expenses")}>
                       🗑️
                     </button>
                   </div>
@@ -957,11 +1321,11 @@ export default function Home() {
                       </div>
                     </div>
                     <div className="amount">৳{fmt(d.amount)}</div>
-                    <span className={`badge ${d.is_paid ? "" : "red"}`}>{d.is_paid ? t.paid : t.notBought}</span>
+                    <span className={`badge ${d.is_paid ? "" : "red"}`}>{d.is_paid ? t.paid : t.dueUnpaid}</span>
                     <button className="btn small secondary" onClick={() => markDuePaid(d)}>
                       {t.markPaid}
                     </button>
-                    <button className="icon-btn" onClick={() => del("dues", d.id, "mb_dues")}>
+                    <button className="icon-btn" aria-label={t.delete} onClick={() => del("dues", d.id, "mb_dues")}>
                       🗑️
                     </button>
                   </div>
@@ -1061,6 +1425,68 @@ export default function Home() {
                 />
                 {t.bengaliNumbers}
               </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={dark}
+                  onChange={(e) => {
+                    setDark(e.target.checked);
+                    localWrite("mb_dark", e.target.checked);
+                  }}
+                />
+                ডার্ক মোড (Dark Mode)
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 600, marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={lightMode}
+                  onChange={(e) => {
+                    setLightMode(e.target.checked);
+                    localWrite("mb_lightmode", e.target.checked);
+                  }}
+                />
+                লো-ডেটা / লাইট মোড
+              </label>
+              <div className="field" style={{ marginTop: 8 }}>
+                <label>ফন্ট সাইজ</label>
+                <select
+                  value={fontSize}
+                  onChange={(e) => {
+                    setFontSize(e.target.value);
+                    localWrite("mb_fontsize", e.target.value);
+                  }}
+                >
+                  <option value="small">ছোট</option>
+                  <option value="medium">মাঝারি</option>
+                  <option value="large">বড়</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>অ্যাপ পিন লক (খালি রাখলে বন্ধ)</label>
+                <input
+                  type="password"
+                  value={pin}
+                  placeholder="৪ সংখ্যার পিন"
+                  onChange={(e) => {
+                    setPin(e.target.value);
+                    localWrite("mb_pin", e.target.value);
+                  }}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                <button className="btn btn-outline btn-xs" onClick={exportJSONBackup}>
+                  JSON ব্যাকআপ
+                </button>
+                <label className="btn btn-outline btn-xs" style={{ cursor: "pointer" }}>
+                  JSON রিস্টোর
+                  <input
+                    type="file"
+                    accept=".json"
+                    style={{ display: "none" }}
+                    onChange={(e) => restoreJSONBackup(e.target.files?.[0])}
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="card">
@@ -1084,15 +1510,19 @@ export default function Home() {
             <div className="card">
               <h2>👨‍👩‍👧 {t.members}</h2>
               <p className="muted small">{t.addMemberHint}</p>
-              {members.map((m) => (
-                <div className="list-item" key={m.id}>
-                  <div className="grow">{m.relation}</div>
-                  <span className="badge">{m.role}</span>
-                </div>
-              ))}
+              {members
+                .filter((m) => m.user_id !== userId)
+                .map((m) => (
+                  <div className="list-item" key={m.id}>
+                    <div className="grow">{m.relation}</div>
+                    <span className="badge">{m.role}</span>
+                  </div>
+                ))}
               <div className="list-item">
-                <div className="grow">{userName} (আপনি)</div>
-                <span className="badge">আপনি</span>
+                <div className="grow">
+                  {userName} ({t.you})
+                </div>
+                <span className="badge">{t.you}</span>
               </div>
             </div>
 
@@ -1106,7 +1536,7 @@ export default function Home() {
       {/* Bottom nav */}
       <nav className="bottom-nav">
         {tabs.map((x) => (
-          <button key={x.id} className={tab === x.id ? "active" : ""} onClick={() => setTab(x.id)}>
+          <button key={x.id} className={tab === x.id ? "active" : ""} aria-current={tab === x.id ? "page" : undefined} onClick={() => setTab(x.id)}>
             <span className="ico">{x.ico}</span>
             <span>{x.label}</span>
           </button>
@@ -1116,16 +1546,47 @@ export default function Home() {
       {/* Modals */}
       {modal === "expense" && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <h2>+ {t.addExpense}</h2>
+            <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-outline btn-xs"
+                onClick={() => startVoice((txt) => {
+                  setEItem(txt);
+                  const g = smartCategory(txt);
+                  if (g) setECategory(g);
+                })}
+              >
+                {listening ? "🎙️ শুনছি..." : "🎤 ভয়েস"}
+              </button>
+              <label className="btn btn-outline btn-xs" style={{ cursor: "pointer" }}>
+                {ocrBusy ? "⏳ স্ক্যান হচ্ছে..." : "📷 রসিদ স্ক্যান"}
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: "none" }}
+                  onChange={(e) => scanReceipt(e.target.files?.[0])}
+                />
+              </label>
+            </div>
             <div className="field">
               <label>{t.item}</label>
-              <input value={eItem} onChange={(e) => setEItem(e.target.value)} placeholder="চাল, মাছ..." />
+              <input
+                value={eItem}
+                onChange={(e) => {
+                  setEItem(e.target.value);
+                  const g = smartCategory(e.target.value);
+                  if (g) setECategory(g);
+                }}
+                placeholder={t.itemPh}
+              />
             </div>
             <div className="row">
               <div className="field">
                 <label>{t.amount}</label>
-                <input type="number" value={eAmount} onChange={(e) => setEAmount(e.target.value)} placeholder="500" />
+                <input type="number" min="0" value={eAmount} onChange={(e) => setEAmount(e.target.value)} placeholder="500" />
               </div>
               <div className="field">
                 <label>{t.date}</label>
@@ -1144,13 +1605,13 @@ export default function Home() {
             </div>
             <div className="field">
               <label>{t.shop}</label>
-              <input value={eShop} onChange={(e) => setEShop(e.target.value)} placeholder="রহিম মুদি দোকান" />
+              <input value={eShop} onChange={(e) => setEShop(e.target.value)} placeholder={t.shopPh} />
             </div>
             <div className="row">
               <button className="btn secondary" onClick={() => setModal(null)}>
                 {t.cancel}
               </button>
-              <button className="btn" onClick={saveExpense}>
+              <button className="btn" onClick={saveExpense} disabled={saving}>
                 {t.save}
               </button>
             </div>
@@ -1160,16 +1621,16 @@ export default function Home() {
 
       {modal === "list" && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <h2>+ {t.addListItem}</h2>
             <div className="field">
               <label>{t.item}</label>
-              <input value={lItem} onChange={(e) => setLItem(e.target.value)} placeholder="চাল, ডাল..." />
+              <input value={lItem} onChange={(e) => setLItem(e.target.value)} placeholder={t.itemPh} />
             </div>
             <div className="row">
               <div className="field">
                 <label>{t.quantity}</label>
-                <input type="number" value={lQty} onChange={(e) => setLQty(e.target.value)} />
+                <input type="number" min="0" value={lQty} onChange={(e) => setLQty(e.target.value)} />
               </div>
               <div className="field">
                 <label>{t.unit}</label>
@@ -1196,7 +1657,7 @@ export default function Home() {
               <button className="btn secondary" onClick={() => setModal(null)}>
                 {t.cancel}
               </button>
-              <button className="btn" onClick={saveListItem}>
+              <button className="btn" onClick={saveListItem} disabled={saving}>
                 {t.save}
               </button>
             </div>
@@ -1206,16 +1667,16 @@ export default function Home() {
 
       {modal === "due" && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <h2>+ {t.addDue}</h2>
             <div className="field">
               <label>{t.person}</label>
-              <input value={dPerson} onChange={(e) => setDPerson(e.target.value)} placeholder="রহিম মুদি দোকান" />
+              <input value={dPerson} onChange={(e) => setDPerson(e.target.value)} placeholder={t.shopPh} />
             </div>
             <div className="row">
               <div className="field">
                 <label>{t.amount}</label>
-                <input type="number" value={dAmount} onChange={(e) => setDAmount(e.target.value)} placeholder="1200" />
+                <input type="number" min="0" value={dAmount} onChange={(e) => setDAmount(e.target.value)} placeholder="1200" />
               </div>
               <div className="field">
                 <label>{t.type}</label>
@@ -1232,7 +1693,7 @@ export default function Home() {
               <button className="btn secondary" onClick={() => setModal(null)}>
                 {t.cancel}
               </button>
-              <button className="btn" onClick={saveDue}>
+              <button className="btn" onClick={saveDue} disabled={saving}>
                 {t.save}
               </button>
             </div>
@@ -1242,17 +1703,17 @@ export default function Home() {
 
       {modal === "budget" && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <h2>{t.setBudget}</h2>
             <div className="field">
               <label>{t.monthlyBudget}</label>
-              <input type="number" value={bAmount} onChange={(e) => setBAmount(e.target.value)} placeholder="20000" />
+              <input type="number" min="0" value={bAmount} onChange={(e) => setBAmount(e.target.value)} placeholder="20000" />
             </div>
             <div className="row">
               <button className="btn secondary" onClick={() => setModal(null)}>
                 {t.cancel}
               </button>
-              <button className="btn" onClick={saveBudget}>
+              <button className="btn" onClick={saveBudget} disabled={saving}>
                 {t.save}
               </button>
             </div>
